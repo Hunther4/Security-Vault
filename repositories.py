@@ -119,6 +119,7 @@ class SecurityValidator:
 
 class AES256GCMChunkedProvider(ICryptoProvider):
     CHUNK_SIZE = 64 * 1024
+    MAX_CHUNK_SIZE = 1024 * 1024
     def __init__(self, key_hex: str):
         self.key = bytes.fromhex(key_hex)
         if len(self.key) != 32:
@@ -136,17 +137,26 @@ class AES256GCMChunkedProvider(ICryptoProvider):
                 chunk = remaining_stream.read(self.CHUNK_SIZE)
                 if not chunk: break
                 yield chunk
-        for idx, chunk in enumerate(chunk_generator()):
+        chunk_idx = 0
+        for chunk in chunk_generator():
             total_bytes += len(chunk)
             if total_bytes > max_size:
                 raise BufferError(f"Excede límite de {max_size} bytes.")
-            # Sequence number as AAD (4 bytes, big endian)
-            aad = idx.to_bytes(4, byteorder='big')
+            # Sequence number + isFinal=0 as AAD (5 bytes)
+            aad = chunk_idx.to_bytes(4, byteorder='big') + b'\x00'
             nonce = os.urandom(12)
             ciphertext = aesgcm.encrypt(nonce, chunk, aad)
             output_stream.write(len(ciphertext).to_bytes(4, byteorder='big'))
             output_stream.write(nonce)
             output_stream.write(ciphertext)
+            chunk_idx += 1
+        # Authenticated empty final chunk (isFinal=1) to prevent silent truncation
+        final_aad = chunk_idx.to_bytes(4, byteorder='big') + b'\x01'
+        final_nonce = os.urandom(12)
+        final_cipher = aesgcm.encrypt(final_nonce, b'', final_aad)
+        output_stream.write(len(final_cipher).to_bytes(4, byteorder='big'))
+        output_stream.write(final_nonce)
+        output_stream.write(final_cipher)
         return total_bytes
     
     def decrypt_stream(self, input_stream: BinaryIO, output_stream: BinaryIO) -> None:
@@ -164,6 +174,8 @@ class AES256GCMChunkedProvider(ICryptoProvider):
             if len(first_len_bytes) < 4: return
             
             chunk_size = int.from_bytes(first_len_bytes, byteorder='big')
+            if chunk_size > self.MAX_CHUNK_SIZE:
+                raise ValueError(f"Chunk size {chunk_size} exceeds maximum allowed {self.MAX_CHUNK_SIZE}")
             nonce = input_stream.read(12)
             ciphertext = input_stream.read(chunk_size)
             plaintext_chunk = aesgcm.decrypt(nonce, ciphertext, None)
@@ -174,24 +186,38 @@ class AES256GCMChunkedProvider(ICryptoProvider):
                 chunk_size_bytes = input_stream.read(4)
                 if not chunk_size_bytes: break
                 chunk_size = int.from_bytes(chunk_size_bytes, byteorder='big')
+                if chunk_size > self.MAX_CHUNK_SIZE:
+                    raise ValueError(f"Chunk size {chunk_size} exceeds maximum allowed {self.MAX_CHUNK_SIZE}")
                 nonce = input_stream.read(12)
                 ciphertext = input_stream.read(chunk_size)
                 plaintext_chunk = aesgcm.decrypt(nonce, ciphertext, None)
                 output_stream.write(plaintext_chunk)
             return
 
-        # Version 1: use sequence numbers as AAD
+        # Version 1: sequence number + isFinal flag as 5-byte AAD
         chunk_idx = 0
+        seen_final = False
         while True:
             chunk_size_bytes = input_stream.read(4)
             if not chunk_size_bytes: break
+            if seen_final:
+                raise ValueError("Unexpected trailing data after final chunk")
             chunk_size = int.from_bytes(chunk_size_bytes, byteorder='big')
+            if chunk_size > self.MAX_CHUNK_SIZE:
+                raise ValueError(f"Chunk size {chunk_size} exceeds maximum allowed {self.MAX_CHUNK_SIZE}")
             nonce = input_stream.read(12)
             ciphertext = input_stream.read(chunk_size)
-            aad = chunk_idx.to_bytes(4, byteorder='big')
-            plaintext_chunk = aesgcm.decrypt(nonce, ciphertext, aad)
-            output_stream.write(plaintext_chunk)
+            aad_prefix = chunk_idx.to_bytes(4, byteorder='big')
+            try:
+                plaintext_chunk = aesgcm.decrypt(nonce, ciphertext, aad_prefix + b'\x00')
+            except Exception:
+                plaintext_chunk = aesgcm.decrypt(nonce, ciphertext, aad_prefix + b'\x01')
+                seen_final = True
+            if plaintext_chunk:
+                output_stream.write(plaintext_chunk)
             chunk_idx += 1
+        if not seen_final:
+            raise ValueError("Truncated stream: missing final chunk")
 
 
 class LocalStorageRepository(IStorageRepository):
@@ -313,9 +339,9 @@ class SQLiteRepository(ISQLRepository):
             db_doc = session.query(DocumentModel).filter_by(id=doc_id).first()
             if not db_doc:
                 raise DocumentNotFoundError(f"Documento no encontrado con ID: {doc_id}")
-            # Return key_id used for encryption (fallback to latest active if not set for old docs)
+            # Return key_id used for encryption (fallback handled by caller if None)
             key_id = db_doc.key_id if db_doc.key_id else None
-            return db_doc.storage_path, db_doc.original_filename, key_id
+            return db_doc.storage_path, db_doc.safe_filename, key_id
 
     def list_all(self) -> list[dict]:
         with self.Session() as session:
@@ -388,9 +414,7 @@ class KeyRepository(IKeyRepository):
             return KeyVersion(key_record.id, master_key_hex, key_record.created_at, expires_at, True)
     def rotate_key(self, new_master_key_hex: str) -> KeyVersion:
         with self.Session() as session:
-            active_key = session.query(KeyVersionModel).filter_by(is_active=1).first()
-            if active_key:
-                active_key.is_active = 0
+            session.query(KeyVersionModel).filter_by(is_active=1).update({"is_active": 0})
             from datetime import timedelta
             expires_at = datetime.now() + timedelta(days=7)
             encrypted_key = self._encrypt_key(new_master_key_hex)

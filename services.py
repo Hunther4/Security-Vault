@@ -30,7 +30,7 @@ class VaultService:
     def rotate_key_manually(self) -> dict:
         """Manually rotate the master key. Returns new key info."""
         new_key_hex = os.urandom(32).hex()
-        new_key = self._key_repo.create_key_version(new_key_hex)
+        new_key = self._key_repo.rotate_key(new_key_hex)
         self._last_rotation = datetime.now(timezone.utc)
         logger.info(f"Key manually rotated. New version: {new_key.id}")
         return {
@@ -71,14 +71,17 @@ class VaultService:
             document = Document(id=doc_id, original_filename=original_filename, safe_filename=safe_filename, content_type=content_type, size_bytes=total_size, created_at=datetime.now(timezone.utc))
             # Save with key_id so we can decrypt later
             self._sql_db.save_metadata(document, storage_path, key_id_used)
-            self._sql_db.log_audit(doc_id, "UPLOAD_SUCCESS", actor, key_id_used)
-            logger.info(f"Document {doc_id} encrypted with key_id {key_id_used}")
-            # NO automatic rotation - key_id is stored for decryption
-            return document, key_id_used
         except Exception as e:
             if os.path.exists(storage_path):
                 os.remove(storage_path)
             raise RuntimeError(f"Fallo en BD, archivo huérfano eliminado: {e}")
+
+        try:
+            self._sql_db.log_audit(doc_id, "UPLOAD_SUCCESS", actor, key_id_used)
+        except Exception as e:
+            logger.error(f"Audit log failed for document {doc_id}: {e}")
+        logger.info(f"Document {doc_id} encrypted with key_id {key_id_used}")
+        return document, key_id_used
 
     def download_secure_document(self, document_id: str, actor: str) -> Tuple[str, BinaryIO]:
         """Download and decrypt a document.
@@ -88,8 +91,8 @@ class VaultService:
         """
         storage_path, original_filename, key_id = self._sql_db.get_metadata(document_id)
         
-        # Get the key that was used for this document
-        key_version = self._key_repo.get_key_by_id(key_id)
+        # Get the key that was used for this document (fallback to active key for legacy docs)
+        key_version = self._key_repo.get_key_by_id(key_id) if key_id else self._key_repo.get_active_key()
         crypto = self._crypto.__class__(key_hex=key_version.master_key_hex)
         
         # Use TemporaryFile with context manager to ensure proper cleanup

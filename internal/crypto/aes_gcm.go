@@ -50,9 +50,10 @@ func EncryptStream(key []byte, input io.Reader, output io.Writer) (int64, error)
 				return total, fmt.Errorf("nonce generation: %w", err)
 			}
 
-			// Sequence number as AAD (4 bytes, BigEndian)
-			aad := make([]byte, 4)
-			binary.BigEndian.PutUint32(aad, chunkIdx)
+			// Sequence number + isFinal=0 as AAD (5 bytes)
+			aad := make([]byte, 5)
+			binary.BigEndian.PutUint32(aad[:4], chunkIdx)
+			aad[4] = 0
 
 			ciphertext := aesgcm.Seal(nil, nonce, chunk, aad)
 
@@ -78,6 +79,27 @@ func EncryptStream(key []byte, input io.Reader, output io.Writer) (int64, error)
 		if err != nil {
 			return total, fmt.Errorf("read error: %w", err)
 		}
+	}
+
+	// Authenticated empty final chunk (isFinal=1) to prevent silent truncation
+	finalNonce := make([]byte, NonceSize)
+	if _, err := io.ReadFull(rand.Reader, finalNonce); err != nil {
+		return total, fmt.Errorf("final nonce generation: %w", err)
+	}
+	finalAAD := make([]byte, 5)
+	binary.BigEndian.PutUint32(finalAAD[:4], chunkIdx)
+	finalAAD[4] = 1
+	finalCipher := aesgcm.Seal(nil, finalNonce, nil, finalAAD)
+	lenBuf := make([]byte, 4)
+	binary.BigEndian.PutUint32(lenBuf, uint32(len(finalCipher)))
+	if _, err := output.Write(lenBuf); err != nil {
+		return total, fmt.Errorf("write final length: %w", err)
+	}
+	if _, err := output.Write(finalNonce); err != nil {
+		return total, fmt.Errorf("write final nonce: %w", err)
+	}
+	if _, err := output.Write(finalCipher); err != nil {
+		return total, fmt.Errorf("write final ciphertext: %w", err)
 	}
 
 	return total, nil
@@ -119,6 +141,9 @@ func DecryptStream(key []byte, input io.Reader, output io.Writer) error {
 			return fmt.Errorf("read first chunk length: %w", err)
 		}
 		chunkSize := binary.BigEndian.Uint32(lenBuf)
+		if chunkSize > MaxChunkSize {
+			return fmt.Errorf("chunk size %d exceeds maximum allowed %d", chunkSize, MaxChunkSize)
+		}
 
 		nonce := make([]byte, NonceSize)
 		if _, err := io.ReadFull(input, nonce); err != nil {
@@ -149,6 +174,9 @@ func DecryptStream(key []byte, input io.Reader, output io.Writer) error {
 				return fmt.Errorf("read chunk length: %w", err)
 			}
 			chunkSize := binary.BigEndian.Uint32(lenBuf)
+			if chunkSize > MaxChunkSize {
+				return fmt.Errorf("chunk size %d exceeds maximum allowed %d", chunkSize, MaxChunkSize)
+			}
 			nonce := make([]byte, NonceSize)
 			if _, err := io.ReadFull(input, nonce); err != nil {
 				return fmt.Errorf("read nonce: %w", err)
@@ -168,8 +196,9 @@ func DecryptStream(key []byte, input io.Reader, output io.Writer) error {
 		return nil
 	}
 
-	// Version 1: use sequence numbers as AAD
+	// Version 1: sequence number + isFinal flag as 5-byte AAD
 	var chunkIdx uint32
+	seenFinal := false
 	for {
 		lenBuf := make([]byte, 4)
 		if _, err := io.ReadFull(input, lenBuf); err != nil {
@@ -177,6 +206,9 @@ func DecryptStream(key []byte, input io.Reader, output io.Writer) error {
 				break
 			}
 			return fmt.Errorf("read chunk length: %w", err)
+		}
+		if seenFinal {
+			return fmt.Errorf("unexpected trailing data after final chunk")
 		}
 		chunkSize := binary.BigEndian.Uint32(lenBuf)
 		if chunkSize > MaxChunkSize {
@@ -190,16 +222,28 @@ func DecryptStream(key []byte, input io.Reader, output io.Writer) error {
 		if _, err := io.ReadFull(input, ciphertext); err != nil {
 			return fmt.Errorf("read ciphertext: %w", err)
 		}
-		aad := make([]byte, 4)
-		binary.BigEndian.PutUint32(aad, chunkIdx)
+		aad := make([]byte, 5)
+		binary.BigEndian.PutUint32(aad[:4], chunkIdx)
+		aad[4] = 0
 		plaintext, err := aesgcm.Open(nil, nonce, ciphertext, aad)
 		if err != nil {
-			return fmt.Errorf("decrypt chunk: %w", err)
+			// Check if this is the authenticated final sentinel chunk (isFinal=1)
+			aad[4] = 1
+			plaintext, err = aesgcm.Open(nil, nonce, ciphertext, aad)
+			if err != nil {
+				return fmt.Errorf("decrypt chunk: %w", err)
+			}
+			seenFinal = true
 		}
-		if _, err := output.Write(plaintext); err != nil {
-			return fmt.Errorf("write plaintext: %w", err)
+		if len(plaintext) > 0 {
+			if _, err := output.Write(plaintext); err != nil {
+				return fmt.Errorf("write plaintext: %w", err)
+			}
 		}
 		chunkIdx++
+	}
+	if !seenFinal {
+		return fmt.Errorf("truncated stream: missing final chunk")
 	}
 
 	return nil

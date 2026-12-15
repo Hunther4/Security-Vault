@@ -208,3 +208,23 @@ func TestBackwardCompatibilityV0(t *testing.T) {
 		t.Fatalf("v0 roundtrip mismatch")
 	}
 }
+
+func TestDecryptTruncatedStream(t *testing.T) {
+	key := make([]byte, 32)
+	rand.Read(key)
+
+	var encBuf bytes.Buffer
+	if _, err := EncryptStream(key, bytes.NewReader([]byte("secret payload")), &encBuf); err != nil {
+		t.Fatalf("encrypt: %v", err)
+	}
+
+	// Truncate final sentinel chunk (keep only version byte + first chunk)
+	raw := encBuf.Bytes()
+	firstChunkLen := binary.BigEndian.Uint32(raw[1:5])
+	truncated := raw[:1+4+NonceSize+firstChunkLen]
+
+	var decBuf bytes.Buffer
+	if err := DecryptStream(key, bytes.NewReader(truncated), &decBuf); err == nil {
+		t.Fatal("expected error for truncated stream missing final chunk, got nil")
+	}
+}

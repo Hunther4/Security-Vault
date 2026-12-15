@@ -201,10 +201,11 @@ def download_document(
         # Close the stream after the response is sent
         background_tasks.add_task(decrypted_stream.close)
         
+        safe_cd_name = filename.replace('"', "").replace("\r", "").replace("\n", "")
         return StreamingResponse(
             decrypted_stream,
             media_type="application/octet-stream",
-            headers={"Content-Disposition": f"attachment; filename={filename}"},
+            headers={"Content-Disposition": f'attachment; filename="{safe_cd_name}"'},
         )
     except HTTPException:
         raise

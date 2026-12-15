@@ -1,15 +1,16 @@
 package client
 
 import (
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 const defaultActor = "vault-cli"
@@ -24,7 +25,7 @@ func New(baseURL, apiKey string) *Client {
 	return &Client{
 		baseURL:    baseURL,
 		apiKey:     apiKey,
-		httpClient: &http.Client{},
+		httpClient: &http.Client{Timeout: 60 * time.Second},
 	}
 }
 
@@ -67,24 +68,31 @@ func (c *Client) Upload(filePath, actor string) (*UploadResponse, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open file: %w", err)
 	}
-	defer f.Close()
+	pr, pw := io.Pipe()
+	w := multipart.NewWriter(pw)
+	go func() {
+		defer f.Close()
+		part, err := w.CreateFormFile("file", filepath.Base(filePath))
+		if err != nil {
+			pw.CloseWithError(fmt.Errorf("create form file: %w", err))
+			return
+		}
+		if _, err := io.Copy(part, f); err != nil {
+			pw.CloseWithError(fmt.Errorf("copy file: %w", err))
+			return
+		}
+		if err := w.WriteField("actor", actor); err != nil {
+			pw.CloseWithError(fmt.Errorf("write actor field: %w", err))
+			return
+		}
+		if err := w.Close(); err != nil {
+			pw.CloseWithError(fmt.Errorf("close multipart writer: %w", err))
+			return
+		}
+		pw.Close()
+	}()
 
-	var buf bytes.Buffer
-	w := multipart.NewWriter(&buf)
-
-	part, err := w.CreateFormFile("file", filepath.Base(filePath))
-	if err != nil {
-		return nil, fmt.Errorf("create form file: %w", err)
-	}
-	if _, err := io.Copy(part, f); err != nil {
-		return nil, fmt.Errorf("copy file: %w", err)
-	}
-	if err := w.WriteField("actor", actor); err != nil {
-		return nil, fmt.Errorf("write actor field: %w", err)
-	}
-	w.Close()
-
-	req, err := http.NewRequest("POST", c.baseURL+"/upload", &buf)
+	req, err := http.NewRequest("POST", c.baseURL+"/upload", pr)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +113,7 @@ func (c *Client) Download(documentID, outputDir, actor string) (string, error) {
 		actor = defaultActor
 	}
 
-	req, err := c.newRequest("GET", "/download/"+documentID+"?actor="+actor, nil)
+	req, err := c.newRequest("GET", "/download/"+url.PathEscape(documentID)+"?actor="+url.QueryEscape(actor), nil)
 	if err != nil {
 		return "", err
 	}
@@ -121,12 +129,15 @@ func (c *Client) Download(documentID, outputDir, actor string) (string, error) {
 		return "", fmt.Errorf("API error (%d): %s", resp.StatusCode, string(body))
 	}
 
-	// Parse filename from Content-Disposition header
-	filename := documentID
+	// Parse and sanitize filename from Content-Disposition header
+	filename := filepath.Base(documentID)
 	if cd := resp.Header.Get("Content-Disposition"); cd != "" {
 		_, params, err := mime.ParseMediaType(cd)
 		if err == nil && params["filename"] != "" {
-			filename = params["filename"]
+			base := filepath.Base(params["filename"])
+			if base != "" && base != "." && base != ".." {
+				filename = base
+			}
 		}
 	}
 
